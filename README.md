@@ -17,6 +17,21 @@ python tools/vic2_advisor.py savegame.v2 --out brief.md --watch   # refresh as y
 
 It is read-only and never modifies your saves. Run `python tools/vic2_advisor.py --selftest` to verify the parser.
 
+For live state without saving, `tools/vic2_observer.py` (Windows) can also read the screen or the game process memory:
+
+```
+pip install mss pynput                       # screenshot + hotkey support
+export MISTRAL_API_KEY=...                   # vision calls (Mistral Large / Pixtral)
+python tools/vic2_observer.py screenshot --ask "What should I do?"        # screen -> model
+python tools/vic2_observer.py loop --every 10 --out obs.md --save autosave.v2
+python tools/vic2_observer.py memory scan 812.3 --type float --state mem.json   # find treasury in v2game.exe
+python tools/vic2_observer.py memory narrow 790.1 --state mem.json
+python tools/vic2_observer.py memory track treasury 0x1A2B3C4 --type float --state mem.json
+python tools/vic2_observer.py memory read --state mem.json
+```
+
+Memory addresses drift between game patches, so rescan each session. Screenshot mode only sees what is on screen. Single-player use only — do not read memory in multiplayer. Run `python tools/vic2_observer.py selftest` to verify the scanner and JSON plumbing.
+
 ## Credits
 
 - Main menu background: Mistral AI-generated original artwork in the style of a 19th-century Baltic seascape painting, created for this mod. No third-party copyright applies.
