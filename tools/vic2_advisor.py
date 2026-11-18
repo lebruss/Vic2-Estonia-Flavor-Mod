@@ -470,11 +470,91 @@ SYSTEM_PROMPT = (
 DEFAULT_ASK = "What should I prioritize right now, and why?"
 
 
-def render_prompt(brief, ask):
+def render_prompt(brief, ask, examples=None):
+    ex_block = ""
+    if examples:
+        ex_block = ("\n=== RELEVANT PAST SESSIONS (from your play log) ===\n"
+                    + "\n\n".join(examples)
+                    + "\n=== END PAST SESSIONS ===\n")
     return (
         "=== SYSTEM ===\n" + SYSTEM_PROMPT + "\n\n"
-        "=== USER ===\n" + brief + "\nQuestion: " + ask + "\n"
+        "=== USER ===\n" + brief + ex_block + "\nQuestion: " + ask + "\n"
     )
+
+
+# ------------------------------------------------------- session log ("training")
+def append_session(log_path, record):
+    """Append one JSONL record to the play log. answer=None until recorded."""
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, default=str) + "\n")
+
+
+def load_sessions(log_path):
+    p = Path(log_path)
+    if not p.exists():
+        return []
+    return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+def record_answer(log_path, answer):
+    """Attach an answer to the most recent unanswered log entry. True if found."""
+    p = Path(log_path)
+    sessions = load_sessions(log_path)
+    for s in reversed(sessions):
+        if not s.get("answer"):
+            s["answer"] = answer
+            p.write_text("\n".join(json.dumps(x, default=str) for x in sessions) + "\n",
+                         encoding="utf-8")
+            return True
+    return False
+
+
+def _tokens(text):
+    return set(re.findall(r"[a-z0-9_.\-]+", (text or "").lower()))
+
+
+def retrieve_examples(log_path, brief, tag, k=3):
+    """Few-shot retrieval: most similar *answered* past sessions, formatted."""
+    if k <= 0 or not Path(log_path).exists():
+        return []
+    cur = _tokens(brief)
+    scored = []
+    for s in load_sessions(log_path):
+        if not s.get("answer"):
+            continue
+        score = len(cur & _tokens(s.get("brief", "")))
+        if tag and s.get("tag") == tag:
+            score += 10
+        if s.get("date") and s.get("date") in (brief or ""):
+            score += 2
+        scored.append((score, s))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    out = []
+    for score, s in scored[:k]:
+        if score <= 0:
+            continue
+        out.append(f"--- past session {s.get('date', '?')} ({s.get('tag', '?')}) ---\n"
+                   f"Q: {s.get('question', '')}\nA: {s['answer']}")
+    return out
+
+
+def export_finetune(log_path, out_path):
+    """Export answered sessions as Mistral La Plateforme fine-tuning JSONL
+    (one {"messages": [...]} object per line). Upload via the Files API and
+    create a job with POST /v1/fine_tuning/jobs; check docs.mistral.ai for
+    which base models currently accept fine-tuning."""
+    lines = []
+    for s in load_sessions(log_path):
+        if not s.get("answer"):
+            continue
+        user = (s.get("brief", "") + "\nQuestion: " + (s.get("question") or DEFAULT_ASK))
+        lines.append(json.dumps({"messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": s["answer"]},
+        ]}))
+    Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(lines)
 
 
 # ------------------------------------------------------------- selftest
@@ -536,6 +616,30 @@ def selftest():
     assert "=== SYSTEM ===" in prompt and "=== USER ===" in prompt
     decs = mod_decisions(DEFAULT_MOD, "EST")
     assert isinstance(decs, list)
+
+    # session log: append, few-shot retrieval, answer recording, fine-tune export
+    import tempfile
+    tmp = Path(tempfile.mkdtemp())
+    log = tmp / "sessions.jsonl"
+    append_session(log, {"ts": "t1", "source": "save", "tag": "EST", "date": "1890.5.12",
+                         "brief": "prestige 42 infamy 3 war The Baltic War treasury 100",
+                         "question": "go to war?", "answer": "yes, strike now"})
+    append_session(log, {"ts": "t2", "source": "save", "tag": "EST", "date": "1891.1.1",
+                         "brief": "prestige 50 infamy 1 peace literacy 0.7",
+                         "question": "tech order?", "answer": "culture then industry"})
+    append_session(log, {"ts": "t3", "source": "save", "tag": "EST", "date": "1891.2.1",
+                         "brief": "unanswered entry", "question": "?", "answer": None})
+    ex = retrieve_examples(log, "prestige 42 infamy 3 war The Baltic War", "EST", 2)
+    assert len(ex) == 2 and "yes, strike now" in ex[0], ex  # most similar first
+    assert record_answer(log, "no, wait for allies") is True
+    assert record_answer(log, "nothing to record") is False
+    ft = tmp / "ft.jsonl"
+    assert export_finetune(log, ft) == 3
+    for line in ft.read_text(encoding="utf-8").splitlines():
+        roles = [m["role"] for m in json.loads(line)["messages"]]
+        assert roles == ["system", "user", "assistant"], roles
+    p = render_prompt("BRIEF", "Q?", ex)
+    assert "PAST SESSIONS" in p and "yes, strike now" in p and "BRIEF" in p
     print("selftest OK")
 
 
@@ -557,7 +661,22 @@ def build_output(args):
         return json.dumps(data, indent=2, default=str) + "\n"
     brief = render_brief(data, DEFAULT_MOD if args.mod else None)
     if args.format == "prompt":
-        return render_prompt(brief, args.ask or DEFAULT_ASK)
+        examples = []
+        if args.log and args.examples:
+            examples = retrieve_examples(args.log, brief,
+                                         data.get("player_tag") or "", args.examples)
+        prompt = render_prompt(brief, args.ask or DEFAULT_ASK, examples)
+        if args.log:
+            append_session(args.log, {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "source": "save",
+                "tag": data.get("player_tag"),
+                "date": data.get("date"),
+                "brief": brief,
+                "question": args.ask or DEFAULT_ASK,
+                "answer": None,
+            })
+        return prompt
     return brief
 
 
@@ -574,14 +693,31 @@ def main():
     ap.add_argument("--watch", action="store_true",
                     help="keep running and regenerate when the save changes")
     ap.add_argument("--interval", type=float, default=3.0, help="watch poll seconds")
+    ap.add_argument("--log", help="play log (JSONL): record this prompt; pair with "
+                                  "--examples N to few-shot from past sessions and "
+                                  "--answer to attach the model's reply")
+    ap.add_argument("--examples", type=int, default=0,
+                    help="include N most similar past sessions in the prompt")
+    ap.add_argument("--answer", help="attach this text as the answer to the latest "
+                                     "unanswered entry in --log")
+    ap.add_argument("--export-finetune", metavar="OUT.jsonl",
+                    help="export answered --log sessions as Mistral fine-tuning JSONL")
     ap.add_argument("--selftest", action="store_true", help="run built-in fixture tests")
     args = ap.parse_args()
 
     if args.selftest:
         selftest()
         return 0
+    if args.answer:
+        ok = record_answer(args.log or "vic2_sessions.jsonl", args.answer)
+        print("answer recorded" if ok else "no unanswered entry in log", file=sys.stderr)
+        return 0 if ok else 1
+    if args.export_finetune:
+        n = export_finetune(args.log or "vic2_sessions.jsonl", args.export_finetune)
+        print(f"exported {n} answered session(s) to {args.export_finetune}", file=sys.stderr)
+        return 0
     if not args.save:
-        ap.error("save path required (or use --selftest)")
+        ap.error("save path required (or use --selftest/--answer/--export-finetune)")
 
     save_path = Path(args.save)
     if args.watch:

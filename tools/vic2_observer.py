@@ -244,6 +244,7 @@ class WinMemoryBackend:
         import ctypes
         from ctypes import wintypes
         self.ctypes = ctypes
+        self.wintypes = wintypes
         self.kernel32 = ctypes.windll.kernel32
 
         TH32CS_SNAPPROCESS = 0x2
@@ -319,6 +320,49 @@ class WinMemoryBackend:
             raise ValueError(f"ReadProcessMemory failed at {addr:#x}")
         return bytes(buf)[:got.value]
 
+    def image_path(self):
+        """Full path of the process executable (for profile identity)."""
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = self.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, self.pid)
+        if not h:
+            raise RuntimeError("OpenProcess(limited) failed")
+        try:
+            buf = self.ctypes.create_unicode_buffer(1024)
+            size = self.wintypes.DWORD(1024)
+            if not self.kernel32.QueryFullProcessImageNameW(
+                    h, 0, buf, self.ctypes.byref(size)):
+                raise RuntimeError("QueryFullProcessImageNameW failed")
+            return buf.value
+        finally:
+            self.kernel32.CloseHandle(h)
+
+    def identity(self):
+        """Identity of the game executable: path + size + mtime. Changes when
+        the game is patched, which is exactly when saved addresses go stale."""
+        exe = self.image_path()
+        st = os.stat(exe)
+        return {"exe": exe, "size": st.st_size, "mtime": st.st_mtime}
+
+
+# ------------------------------------------------------- memory profiles
+PROFILES_FILE = "vic2_profiles.json"
+
+
+def load_profiles(path=PROFILES_FILE):
+    p = Path(path)
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def save_profile(name, identity, tracked, path=PROFILES_FILE):
+    profiles = load_profiles(path)
+    profiles[name] = {"identity": identity, "tracked": tracked,
+                      "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+    Path(path).write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+
+
+def match_identity(saved, current):
+    return saved == current
+
 
 def load_state(path):
     p = Path(path)
@@ -380,6 +424,37 @@ def cmd_memory(args):
             total += size
             count += 1
         print(f"{count} readable committed regions, {total / (1 << 20):.0f} MiB total")
+    elif args.memcmd == "profile-save":
+        backend = WinMemoryBackend(args.process)
+        save_profile(args.name, backend.identity(), state.get("tracked", {}),
+                     args.profiles)
+        print(f"profile '{args.name}' saved ({len(state.get('tracked', {}))} tracked) "
+              f"for {backend.image_path()}")
+    elif args.memcmd == "profile-load":
+        profiles = load_profiles(args.profiles)
+        if args.name not in profiles:
+            sys.exit(f"no profile '{args.name}' in {args.profiles} - "
+                     f"known: {sorted(profiles) or 'none'}")
+        backend = WinMemoryBackend(args.process)
+        current = backend.identity()
+        saved = profiles[args.name]["identity"]
+        if not match_identity(saved, current):
+            print("WARNING: game executable changed since this profile was saved "
+                  "(patch?) - addresses may be stale; verifying by reading:",
+                  file=sys.stderr)
+        state["tracked"] = profiles[args.name]["tracked"]
+        save_state(args.state, state)
+        for label, t in state["tracked"].items():
+            n = 8 if t["type"] == "double" else 4
+            try:
+                raw = backend.read(t["addr"], n)
+                print(f"{label}: {decode_value(raw, t['type'])} @ {t['addr']:#x}")
+            except Exception as e:
+                print(f"{label}: read failed @ {t['addr']:#x}: {e}")
+    elif args.memcmd == "profiles":
+        for name, p in load_profiles(args.profiles).items():
+            print(f"{name}: saved {p.get('saved')}, {len(p.get('tracked', {}))} tracked, "
+                  f"exe={p.get('identity', {}).get('exe')}")
 
 
 # ------------------------------------------------------------ rendering
@@ -393,13 +468,13 @@ def render_obs(obs, source):
     return "\n".join(lines) + "\n"
 
 
-def combine_with_save(save_path, obs_md, ask, model_note=None):
+def combine_with_save(save_path, obs_md, ask, examples=None, model_note=None):
     top = vic2_advisor.parse_save(vic2_advisor.read_save(Path(save_path)))
     data = vic2_advisor.extract(top)
     brief = vic2_advisor.render_brief(data, vic2_advisor.DEFAULT_MOD) + "\n" + obs_md
     if model_note:
         brief += f"\n(observed live via {model_note})\n"
-    return vic2_advisor.render_prompt(brief, ask or vic2_advisor.DEFAULT_ASK)
+    return vic2_advisor.render_prompt(brief, ask or vic2_advisor.DEFAULT_ASK, examples)
 
 
 def emit(text, args):
@@ -431,12 +506,28 @@ def one_shot(args):
                  "(or use --shot for capture-only)")
     obs = vision_extract(shot_path, args.model, api_key)
     obs_md = render_obs(obs, f"screenshot via {args.model}")
+    examples = []
+    if args.log and args.examples:
+        examples = vic2_advisor.retrieve_examples(args.log, obs_md, "", args.examples)
     if args.format == "json":
         emit(json.dumps(obs, indent=2) + "\n", args)
     elif args.format == "prompt" and args.save:
-        emit(combine_with_save(args.save, obs_md, args.ask), args)
+        prompt = combine_with_save(args.save, obs_md, args.ask, examples)
+        if args.log:
+            vic2_advisor.append_session(args.log, {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "screenshot",
+                "obs": obs, "question": args.ask or vic2_advisor.DEFAULT_ASK,
+                "answer": None})
+        emit(prompt, args)
     elif args.format == "prompt":
-        emit(vic2_advisor.render_prompt(obs_md, args.ask or vic2_advisor.DEFAULT_ASK), args)
+        prompt = vic2_advisor.render_prompt(obs_md, args.ask or vic2_advisor.DEFAULT_ASK,
+                                            examples)
+        if args.log:
+            vic2_advisor.append_session(args.log, {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "source": "screenshot",
+                "obs": obs, "question": args.ask or vic2_advisor.DEFAULT_ASK,
+                "answer": None})
+        emit(prompt, args)
     else:
         emit(obs_md, args)
 
@@ -513,6 +604,19 @@ def selftest():
         except RuntimeError as e:
             assert "Windows" in str(e)
 
+    # 6. memory profiles: save/load round-trip and exe-change detection
+    prof = Path(os.environ.get("TMPDIR", "/tmp")) / "vic2_profiles_test.json"
+    ident = {"exe": "C:/Games/Victoria 2/v2game.exe", "size": 12345, "mtime": 999.0}
+    save_profile("hod-3.04", ident, {"treasury": {"addr": 0x1A2B3C4, "type": "float"}},
+                 path=prof)
+    loaded = load_profiles(prof)
+    assert "hod-3.04" in loaded
+    assert match_identity(loaded["hod-3.04"]["identity"], dict(ident))
+    patched = dict(ident, size=12346)
+    assert not match_identity(loaded["hod-3.04"]["identity"], patched)
+    assert loaded["hod-3.04"]["tracked"]["treasury"]["addr"] == 0x1A2B3C4
+    prof.unlink()
+
     print("selftest OK")
 
 
@@ -525,6 +629,11 @@ def add_common(p):
     p.add_argument("--out", help="write output to file instead of stdout")
     p.add_argument("--append", action="store_true", help="append to --out if it exists")
     p.add_argument("--save", help="merge with this .v2 save brief (prompt format)")
+    p.add_argument("--log", help="play log (JSONL) shared with vic2_advisor.py")
+    p.add_argument("--examples", type=int, default=0,
+                   help="few-shot N similar past sessions into the prompt")
+    p.add_argument("--answer", help="attach this text as the answer to the latest "
+                                    "unanswered entry in --log")
 
 
 def main():
@@ -567,6 +676,18 @@ def main():
     p_read.add_argument("--state", default="vic2_mem.json")
     p_regions = msub.add_parser("regions", help="list readable memory regions")
     p_regions.add_argument("--process", default=DEFAULT_PROCESS)
+    p_psave = msub.add_parser("profile-save", help="save tracked addresses keyed to the game exe version")
+    p_psave.add_argument("name")
+    p_psave.add_argument("--process", default=DEFAULT_PROCESS)
+    p_psave.add_argument("--state", default="vic2_mem.json")
+    p_psave.add_argument("--profiles", default=PROFILES_FILE)
+    p_pload = msub.add_parser("profile-load", help="load a profile (warns if the exe changed) and verify reads")
+    p_pload.add_argument("name")
+    p_pload.add_argument("--process", default=DEFAULT_PROCESS)
+    p_pload.add_argument("--state", default="vic2_mem.json")
+    p_pload.add_argument("--profiles", default=PROFILES_FILE)
+    p_plist = msub.add_parser("profiles", help="list saved profiles")
+    p_plist.add_argument("--profiles", default=PROFILES_FILE)
     p_mem.set_defaults(func=lambda a: cmd_memory(a))
 
     sub.add_parser("selftest", help="run built-in tests (no display/API needed)")
@@ -575,6 +696,10 @@ def main():
     if args.cmd == "selftest":
         selftest()
         return 0
+    if getattr(args, "answer", None):
+        ok = vic2_advisor.record_answer(args.log or "vic2_sessions.jsonl", args.answer)
+        print("answer recorded" if ok else "no unanswered entry in log", file=sys.stderr)
+        return 0 if ok else 1
     if args.cmd == "loop":
         if args.hotkey:
             try:

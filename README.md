@@ -30,7 +30,19 @@ python tools/vic2_observer.py memory track treasury 0x1A2B3C4 --type float --sta
 python tools/vic2_observer.py memory read --state mem.json
 ```
 
-Memory addresses drift between game patches, so rescan each session. Screenshot mode only sees what is on screen. Single-player use only — do not read memory in multiplayer. Run `python tools/vic2_observer.py selftest` to verify the scanner and JSON plumbing.
+Memory addresses drift between game patches, so rescan each session. Screenshot mode only sees what is on screen. Single-player use only — do not read memory in multiplayer. Run `python tools/vic2_observer.py selftest` to verify the scanner and JSON plumbing. Save found addresses per game version with `memory profile-save hod-3.04` / `memory profile-load hod-3.04` (it warns if the executable changed).
+
+### Teaching the advisor your playstyle
+
+Every prompt can be logged to a play log, and past sessions are replayed as few-shot examples:
+
+```
+python tools/vic2_advisor.py save.v2 --format prompt --log sessions.jsonl --examples 3 --ask "..."
+# after Mistral Large 4 answers, record it:
+python tools/vic2_advisor.py --log sessions.jsonl --answer "White peace; rebuild first."
+```
+
+Once the log has enough answered sessions, `--export-finetune out.jsonl --log sessions.jsonl` writes a ready-made dataset in Mistral's fine-tuning format (one `{"messages": [...]}` JSONL line per session). Upload it via the Files API and start a job with `POST /v1/fine_tuning/jobs` on La Plateforme to fine-tune an eligible Mistral base model on your own games; check [docs.mistral.ai](https://docs.mistral.ai) for which models currently accept fine-tuning and current pricing (jobs have a minimum fee).
 
 ## Credits
 
